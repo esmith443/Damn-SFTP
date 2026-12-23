@@ -88,5 +88,6 @@ private:
     Bytes rbuf_;
     size_t rpos_ = 0, rend_ = 0;
     std::string peerVersion_;
+    Bytes trustedKey_;
     Bytes myInit_, sessionId_;
 };

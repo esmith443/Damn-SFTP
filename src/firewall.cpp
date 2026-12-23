@@ -54,6 +54,14 @@ template <class F> void forEachRule(INetFwRules* rules, F f) {
     }
 }
 
+long currentNetworks() {
+    ComPtr<INetFwPolicy2> policy;
+    long types = 0;
+    if (FAILED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&policy))) ||
+        FAILED(policy->get_CurrentProfileTypes(&types))) return 0;
+    return types;
+}
+
 void enableDebugPrivilege() {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token)) return;
@@ -92,12 +100,13 @@ HRESULT addRule(INetFwRules* rules, const std::wstring& name, uint16_t port, con
     if (FAILED(hr)) return hr;
     rule->put_Name(Bstr(name).s);
     rule->put_Description(Bstr(L"Added by Damn Simple SFTP Server while its server is running, and removed when it stops.").s);
+    const long networks = currentNetworks();
     if (FAILED(hr = rule->put_Protocol(NET_FW_IP_PROTOCOL_TCP))) return hr;
     if (FAILED(hr = rule->put_LocalPorts(Bstr(std::to_wstring(port)).s))) return hr;
     if (!program.empty() && FAILED(hr = rule->put_ApplicationName(Bstr(program).s))) return hr;
     if (FAILED(hr = rule->put_Direction(NET_FW_RULE_DIR_IN))) return hr;
     if (FAILED(hr = rule->put_Action(NET_FW_ACTION_ALLOW))) return hr;
-    if (FAILED(hr = rule->put_Profiles(NET_FW_PROFILE2_ALL))) return hr;
+    if (FAILED(hr = rule->put_Profiles(networks ? networks : NET_FW_PROFILE2_PRIVATE | NET_FW_PROFILE2_DOMAIN))) return hr;
     if (FAILED(hr = rule->put_Enabled(VARIANT_TRUE))) return hr;
     return rules->Add(rule.Get());
 }
@@ -210,6 +219,8 @@ void FirewallRule::release() {
     if (!tempCopy_.empty()) DeleteFileW(tempCopy_.c_str());
     tempCopy_.clear();
 }
+
+bool onPublicNetwork() { return currentNetworks() & NET_FW_PROFILE2_PUBLIC; }
 
 bool firewallBlocksThisProgram() {
     ComPtr<INetFwRules> rules;

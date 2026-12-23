@@ -518,6 +518,7 @@ void updateProgress() {
         std::wstring s = std::format(L"{}   \u2022   {} of {}   \u2022   {} of {}   \u2022   {}", speedText(bytesPerSecond * 8 / 1e6),
                                      sizeText(done), sizeText(total), numberText(d.filesDone), countText(d.filesTotal, L"file"), countText(uint64_t(d.connected.load()), L"connection"));
         if (bytesPerSecond > 0 && total > done) s += L"   \u2022   " + durationText(uint64_t(double(total - done) / bytesPerSecond) + 1) + L" left";
+        if (d.reconnecting()) s = std::format(L"Connection lost, trying again\u2026   \u2022   {} of {}", sizeText(done), sizeText(total));
         setText(ID_STATUS, d.cancelled() ? L"Stopping\u2026" : s);
         return;
     }

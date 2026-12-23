@@ -15,6 +15,7 @@ private:
     std::wstring tempCopy_;
 };
 
+bool onPublicNetwork();
 bool firewallBlocksThisProgram();
 
 bool runFirewallHelper(int& exitCode);

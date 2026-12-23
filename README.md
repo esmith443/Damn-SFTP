@@ -36,7 +36,7 @@ and run it. The apps aren't code-signed, so Windows may show a SmartScreen warni
 3. Press **Start**, then **Copy** to get an address like `sftp://alex@192.168.1.20:2222`.
 
 - **Read-only by default.** Uploading, renaming and deleting are behind one checkbox.
-- **Firewall handled.** It can open the port while the server runs and close it again when you stop.
+- **Firewall handled.** It can open the port while the server runs and close it again when you stop, only for the type of network you're on.
 - **See who's connected.** Each IP address gets one row with its connections, totals and live speed.
 - **History.** People who leave stay listed until you clear them or close the app.
 - **Kick.** Drops everyone at an IP address and blocks it for five minutes.
@@ -49,9 +49,9 @@ and run it. The apps aren't code-signed, so Windows may show a SmartScreen warni
 4. **Upload:** press **Upload…**, or drop files and folders on the window. They go into the folder you have open.
 
 - **Big files are split** across connections, and small files move side by side, in both directions.
-- **Dropped connections recover.** The missing pieces are sent or fetched again.
+- **Dropped connections recover.** The missing pieces are sent or fetched again, and a transfer waits up to 10 minutes for a lost server to come back.
 - **Nothing gets overwritten by surprise.** Identical files are skipped. Downloads are saved next to a different file with the same name, and uploads ask whether to replace it or keep both.
-- **No half-finished files.** An upload only gets its real name once every byte has arrived.
+- **No half-finished files.** An upload only gets its real name once every byte has arrived, and a file being replaced is kept until then.
 - **Read-only servers are explained.** The upload button tells you when you can't write to a folder, and what to change.
 - **Live progress** with speed, files, connections and time left.
 - **You choose the number of connections**, from 1 to 32, or leave it on Auto.
@@ -76,6 +76,7 @@ and run it. The apps aren't code-signed, so Windows may show a SmartScreen warni
 | **In transit** | File names, contents and passwords are encrypted. Your IP address, the port and the amount of data are still visible to the network. |
 | **Server identity** | The client asks on the first visit, remembers the server's key and warns you if it ever changes. |
 | **Saved passwords** | Encrypted by Windows for your user account. The client only saves one if you tick **Remember**. |
+| **Password guessing** | Ten different wrong passwords block an IP address for 10 minutes. |
 | **Shared folder** | Visitors can't reach anything outside it, and links that lead elsewhere are hidden. |
 | **Downloads** | File names from a server are cleaned up, so they can't write outside your download folder. |
 

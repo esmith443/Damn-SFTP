@@ -7,7 +7,7 @@
 namespace {
 enum : uint32_t { OPEN_WRITE = 2, OPEN_CREATE = 8, OPEN_TRUNCATE = 16 };
 enum : uint32_t { ATTR_SIZE = 1, ATTR_TIMES = 8 };
-enum : uint32_t { STATUS_OK = 0, STATUS_EOF = 1, STATUS_NO_FILE = 2, STATUS_DENIED = 3 };
+enum : uint32_t { STATUS_OK = 0, STATUS_EOF = 1, STATUS_NO_FILE = 2, STATUS_DENIED = 3, STATUS_FAILURE = 4 };
 
 std::wstring readError(DWORD e = GetLastError()) {
     switch (e) {
@@ -53,7 +53,7 @@ public:
         for (auto& [id, q] : requests_) {
             if (q.kind == Kind::Write) q.job->retry.push_back(q.range);
             if (q.kind == Kind::Close) --q.job->handles;
-            if (q.kind == Kind::Rename) q.job->finishing = false;
+            if (q.kind >= Kind::Probe) q.job->finishing = false;
             if (q.job) jobs.insert(q.job);
         }
         for (auto& o : files_) {
@@ -92,7 +92,8 @@ private:
         bool end = false;
         std::wstring createError, error;
     };
-    enum class Kind { OpenFile, SetSize, Write, Close, Rename, MakeFolder, OpenFolder, ReadFolder, Ignore };
+    enum class Kind { OpenFile, SetSize, Write, Close, MakeFolder, OpenFolder, ReadFolder, Ignore,
+                      Probe, ProbeTarget, Rename, MoveOld, PutNew, Restore, Discard };
     struct Request {
         Kind kind;
         JobPtr job;
@@ -153,11 +154,15 @@ private:
         inFlight_ += range.length;
     }
 
+    int finishing() const {
+        return int(std::count_if(requests_.begin(), requests_.end(), [](const auto& r) { return r.second.kind >= Kind::Probe; }));
+    }
+
     bool takeWork() {
         auto open = std::make_shared<OpenFile>();
         {
             std::unique_lock lock(u_.mutex_);
-            if (!u_.finish_.empty()) {
+            if (!u_.finish_.empty() && finishing() < (16 >> std::min(u_.finish_.front()->attempts, 4))) {
                 const JobPtr job = u_.finish_.front();
                 u_.finish_.pop_front();
                 lock.unlock();
@@ -256,19 +261,44 @@ private:
             if (code != STATUS_OK) u_.fail(q.job, reason);
             else finishIfComplete(q.job);
             break;
-        case Kind::Rename: {
-            bool ok = code == STATUS_OK;
-            {
+        case Kind::Probe:
+            if (code == STATUS_NO_FILE || code == STATUS_FAILURE)
+                requests_[c_.request(FXP_STAT, Writer().str(q.job->target).b)] = { Kind::ProbeTarget, q.job };
+            else place(q.job);
+            break;
+        case Kind::ProbeTarget: {
+            RemoteFile now;
+            if (r.type == FXP_ATTRS) readAttributes(r.body, now);
+            if (r.type == FXP_ATTRS && now.size == q.job->size) placed(q.job);
+            else giveUp(q.job, L"the uploaded file disappeared from the server");
+            break;
+        }
+        case Kind::Rename:
+            if (code == STATUS_OK) placed(q.job);
+            else if (code == STATUS_NO_FILE && q.job->attempts > 1)
+                requests_[c_.request(FXP_STAT, Writer().str(q.job->target).b)] = { Kind::ProbeTarget, q.job };
+            else if (q.job->replace && !c_.canReplace()) moveOld(q.job, reason);
+            else giveUp(q.job, reason);
+            break;
+        case Kind::MoveOld:
+            if (code == STATUS_OK) rename(q.job->part, q.job->target, Kind::PutNew, q.job);
+            else giveUp(q.job, q.job->problem);
+            break;
+        case Kind::PutNew:
+            if (code == STATUS_OK) placed(q.job);
+            else giveUp(q.job, reason);
+            break;
+        case Kind::Restore:
+            if (code == STATUS_OK) {
                 std::lock_guard lock(u_.mutex_);
-                if (code == STATUS_NO_FILE && q.job->attempts > 1) ok = true;
-                if (ok) {
-                    q.job->closed = true;
-                    u_.parts_.erase(q.job->part);
-                    ++u_.filesDone;
-                    u_.taskDone();
-                }
+                u_.olds_.erase(q.job->old);
             }
-            if (!ok) u_.fail(q.job, reason);
+            u_.fail(q.job, q.job->problem);
+            break;
+        case Kind::Discard: {
+            std::lock_guard lock(u_.mutex_);
+            if (code == STATUS_OK || code == STATUS_NO_FILE) u_.olds_.erase(q.job->old);
+            settled(*q.job);
             break;
         }
         case Kind::MakeFolder:
@@ -344,16 +374,52 @@ private:
             std::lock_guard lock(u_.mutex_);
             ++job->attempts;
         }
+        if (job->attempts > 1) requests_[c_.request(FXP_STAT, Writer().str(job->part).b)] = { Kind::Probe, job };
+        else place(job);
+    }
+
+    void place(const JobPtr& job) {
         const uint32_t modified = toUnix(job->modified);
         ignore(FXP_SETSTAT, Writer().str(job->part).u32(ATTR_TIMES).u32(modified).u32(modified).b);
-        uint32_t id = 0;
-        if (job->replace && c_.canReplace()) {
-            id = c_.request(FXP_EXTENDED, Writer().str("posix-rename@openssh.com").str(job->part).str(job->target).b);
-        } else {
-            if (job->replace) ignore(FXP_REMOVE, Writer().str(job->target).b);
-            id = c_.request(FXP_RENAME, Writer().str(job->part).str(job->target).b);
+        if (job->replace && c_.canReplace())
+            requests_[c_.request(FXP_EXTENDED, Writer().str("posix-rename@openssh.com").str(job->part).str(job->target).b)] = { Kind::Rename, job };
+        else rename(job->part, job->target, Kind::Rename, job);
+    }
+
+    void rename(const std::string& from, const std::string& to, Kind kind, const JobPtr& job) {
+        requests_[c_.request(FXP_RENAME, Writer().str(from).str(to).b)] = { kind, job };
+    }
+
+    void moveOld(const JobPtr& job, const std::wstring& reason) {
+        {
+            std::lock_guard lock(u_.mutex_);
+            job->moved = true;
+            job->problem = reason;
+            u_.olds_[job->old] = { job->target, job->size };
         }
-        requests_[id] = { Kind::Rename, job };
+        rename(job->target, job->old, Kind::MoveOld, job);
+    }
+
+    void giveUp(const JobPtr& job, const std::wstring& reason) {
+        if (!job->moved) return u_.fail(job, reason);
+        job->problem = reason;
+        rename(job->old, job->target, Kind::Restore, job);
+    }
+
+    void placed(const JobPtr& job) {
+        if (job->moved) {
+            requests_[c_.request(FXP_REMOVE, Writer().str(job->old).b)] = { Kind::Discard, job };
+            return;
+        }
+        std::lock_guard lock(u_.mutex_);
+        settled(*job);
+    }
+
+    void settled(Job& job) {
+        job.closed = true;
+        u_.parts_.erase(job.part);
+        ++u_.filesDone;
+        u_.taskDone();
     }
 
     void ignore(uint8_t type, const Bytes& body) { requests_[c_.request(type, body)] = { Kind::Ignore }; }
@@ -419,6 +485,7 @@ Uploader::~Uploader() {
 void Uploader::start(const std::vector<std::wstring>& paths, const std::string& folder, bool replace) {
     paths_ = paths;
     replace_ = replace;
+    started_ = GetTickCount64();
     folders_.push_back({ L"", folder, 0 });
     openTasks_ = 1;
     launch();
@@ -506,6 +573,7 @@ void Uploader::plan(const Folder& folder, const std::vector<RemoteFile>& existin
         job->local = e.path;
         job->target = remote;
         job->part = remote + kPartSuffix;
+        job->old = std::format("{}.{:x}.dfsc-old", remote, started_);
         job->size = e.size;
         job->replace = replace;
         job->topLevel = !folder.depth;
@@ -539,28 +607,62 @@ bool Uploader::stopIfDenied(uint32_t code, bool topLevel) {
 
 void Uploader::lastWorker() {
     std::vector<std::string> parts;
-    Connection connection;
+    decltype(olds_) olds;
     {
         std::lock_guard lock(mutex_);
-        if (parts_.empty() || skipCleanup_) return;
+        if ((parts_.empty() && olds_.empty()) || skipCleanup_) return;
         parts.assign(parts_.begin(), parts_.end());
+        olds = olds_;
     }
-    Sleep(300);
-    {
-        std::lock_guard lock(mutex_);
-        if (skipCleanup_) return;
-        connections_.push_back(&connection);
-    }
-    try {
-        connection.open(account_);
-        for (size_t i = 0; i < parts.size();) {
-            const size_t end = std::min(parts.size(), i + 100);
-            for (size_t k = i; k < end; ++k) connection.request(FXP_REMOVE, Writer().str(parts[k]).b);
-            for (; i < end; ++i) connection.receive();
+    size_t most = 100;
+    for (int failures = 0; failures < 3 && !(parts.empty() && olds.empty());) {
+        Sleep(300);
+        const size_t before = parts.size() + olds.size();
+        Connection connection;
+        {
+            std::lock_guard lock(mutex_);
+            if (skipCleanup_) return;
+            connections_.push_back(&connection);
         }
-    } catch (const std::exception&) {
-        log_(std::format(L"Could not clean up: {} unfinished file(s) ending in .dfsc-part may be left on the server", parts.size()));
+        bool broken = false;
+        try {
+            connection.open(account_);
+            for (auto it = olds.begin(); it != olds.end();) it = putBack(connection, it->first, it->second) ? olds.erase(it) : std::next(it);
+            while (!parts.empty()) {
+                const size_t batch = std::min(parts.size(), most);
+                for (size_t k = 1; k <= batch; ++k) connection.request(FXP_REMOVE, Writer().str(parts[parts.size() - k]).b);
+                for (size_t k = 0; k < batch; ++k) {
+                    connection.receive();
+                    parts.pop_back();
+                }
+            }
+        } catch (const std::exception&) {
+            broken = true;
+        }
+        std::lock_guard lock(mutex_);
+        std::erase(connections_, &connection);
+        if (!broken) break;
+        most = std::max<size_t>(most / 10, 1);
+        failures = parts.size() + olds.size() < before ? 0 : failures + 1;
     }
-    std::lock_guard lock(mutex_);
-    std::erase(connections_, &connection);
+    if (!parts.empty()) log_(std::format(L"Could not clean up: {} unfinished file(s) ending in .dfsc-part may be left on the server", parts.size()));
+    for (const auto& [old, target] : olds) log_(L"The old version of " + toWide(target.first) + L" may still be on the server as " + toWide(old));
+}
+
+bool Uploader::putBack(Connection& connection, const std::string& old, const std::pair<std::string, uint64_t>& target) {
+    const auto stat = [&](const std::string& path, RemoteFile& f) {
+        connection.request(FXP_STAT, Writer().str(path).b);
+        Connection::Reply r = connection.receive();
+        if (r.type == FXP_ATTRS) readAttributes(r.body, f);
+        return r.type == FXP_ATTRS;
+    };
+    connection.request(FXP_RENAME, Writer().str(old).str(target.first).b);
+    const Connection::Reply r = connection.receive();
+    if (r.type == FXP_STATUS && statusCode(r.body) == STATUS_OK) return true;
+    RemoteFile waiting, now;
+    if (!stat(old, waiting)) return true;
+    if (!stat(target.first, now) || now.size != target.second) return false;
+    connection.request(FXP_REMOVE, Writer().str(old).b);
+    connection.receive();
+    return true;
 }

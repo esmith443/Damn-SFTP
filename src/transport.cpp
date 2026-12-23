@@ -520,7 +520,13 @@ Bytes Transport::clientExchange(const Bytes& peerInit, std::string_view kex, std
     const Bytes hash = sha256(h.b);
     const View keyBlob(reinterpret_cast<const uint8_t*>(key.data()), key.size());
     verifyHostSignature(keyBlob, signature, hostAlg, hash);
-    if (!trust_(keyBlob)) throw std::runtime_error("the server's identity was not accepted");
+    if (trustedKey_.empty()) {
+        if (!trust_(keyBlob)) throw std::runtime_error("the server's identity was not accepted");
+        trustedKey_.assign(keyBlob.begin(), keyBlob.end());
+        trust_ = nullptr;
+    } else if (!std::equal(keyBlob.begin(), keyBlob.end(), trustedKey_.begin(), trustedKey_.end())) {
+        throw std::runtime_error("the server's identity changed during the connection");
+    }
     return hash;
 }
 void Transport::install(Direction& d, std::string_view cipher, const Bytes& kh, char ivId, char keyId, char macId) {

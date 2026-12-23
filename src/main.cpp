@@ -347,7 +347,11 @@ void openFirewall(uint16_t port) {
     const bool ok = g_firewall.open(g_wnd, port, error);
     EnableWindow(g_wnd, TRUE);
     SetForegroundWindow(g_wnd);
-    if (ok) addLog(std::format(L"Firewall opened for port {} until the server stops", port));
+    if (ok) {
+        const bool open = onPublicNetwork();
+        addLog(std::format(L"Firewall opened for port {} on {} networks until the server stops", port, open ? L"public" : L"private"));
+        if (open) addLog(L"Windows treats this network as public. If it is not your own, anyone on it can try to log in.");
+    }
     else addLog(L"Firewall not opened: " + error + L". Other computers may be unable to connect.");
     if (firewallBlocksThisProgram())
         addLog(L"Windows Firewall has a rule that blocks this program. Remove it, or other computers cannot connect.");

@@ -4,6 +4,8 @@
 
 namespace {
 constexpr int kReconnects = 5;
+constexpr ULONGLONG kOutageMs = 10 * 60 * 1000;
+constexpr int kMaxDelayMs = 5000;
 constexpr uint64_t kUnixEpoch = 116444736000000000ull;
 }
 
@@ -97,11 +99,11 @@ void Transfer::workerMain(int index) {
             connections_.push_back(&connection);
         }
         bool fatal = false, opened = false;
+        const uint64_t before = bytesDone + dealtWith_;
         try {
             connection.open(account_);
             opened = true;
             ++connected;
-            failures = 0;
             work(connection);
         } catch (const LoginError& e) {
             fatal = true;
@@ -109,23 +111,29 @@ void Transfer::workerMain(int index) {
         } catch (const std::exception& e) {
             reason = toWide(e.what());
         }
+        if (opened && bytesDone + dealtWith_ != before) {
+            failures = 0;
+            lastProgress_ = GetTickCount64();
+        }
         if (opened) --connected;
 
         std::unique_lock lock(mutex_);
         std::erase(connections_, &connection);
         if (halt_ || !openTasks_) break;
-        if (fatal || ++failures > kReconnects) {
+        const bool outage = !connected && lastProgress_ && GetTickCount64() - lastProgress_ < kOutageMs;
+        if (fatal || (++failures > kReconnects && !outage)) {
             if (--alive_ == 0) {
                 fatal_ = reason;
                 changed_.notify_all();
             }
             return;
         }
-        changed_.wait_for(lock, std::chrono::milliseconds(250 << failures), [&] { return halt_.load() || !openTasks_; });
+        changed_.wait_for(lock, std::chrono::milliseconds(std::min(250 << std::min(failures, 5), kMaxDelayMs)), [&] { return halt_.load() || !openTasks_; });
     }
 }
 
 void Transfer::taskDone() {
+    ++dealtWith_;
     if (--openTasks_) return;
     changed_.notify_all();
     for (Connection* c : connections_) c->abort();

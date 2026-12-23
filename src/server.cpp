@@ -1,6 +1,7 @@
 #include "server.h"
 #include "sftp.h"
 #include <algorithm>
+#include <format>
 
 namespace {
 enum : uint8_t {
@@ -16,7 +17,8 @@ constexpr uint32_t kChannelPacket = 255 * 1024;
 constexpr uint32_t kMaxSendPacket = 255 * 1024;
 constexpr int kMaxLoginAttempts = 5;
 constexpr ULONGLONG kLoginTimeoutMs = 60 * 1000;
-constexpr size_t kMaxClients = 64;
+constexpr int kMaxClients = 64;
+constexpr size_t kMaxLoggingIn = 64;
 
 std::wstring printable(std::string_view s) {
     std::wstring out;
@@ -27,8 +29,8 @@ std::wstring printable(std::string_view s) {
 class Session {
 public:
     using LogFn = Sftp::LogFn;
-    Session(SOCKET s, HostKey& key, const ServerConfig& config, const Vfs& vfs, Traffic& client, Traffic& total, LogFn log)
-        : transport_(s, key), config_(config), vfs_(vfs), client_(client), total_(total), log_(std::move(log)) {}
+    Session(SOCKET s, HostKey& key, const ServerConfig& config, const Vfs& vfs, LoginGuard& guard, Traffic& client, Traffic& total, LogFn log)
+        : transport_(s, key), config_(config), vfs_(vfs), guard_(guard), client_(client), total_(total), log_(std::move(log)) {}
 
     void login() {
         transport_.setDeadline(GetTickCount64() + kLoginTimeoutMs);
@@ -60,13 +62,20 @@ private:
 
             const auto user = r.str(), service = r.str(), method = r.str();
             if (method == "password" && service == "ssh-connection" && r.u8() == 0) {
+                if (guard_.blocked()) throw std::runtime_error("too many wrong passwords from this address");
+                const auto password = r.str();
                 const bool userOk = constantTimeEqual(user, config_.user);
-                const bool passwordOk = constantTimeEqual(r.str(), config_.password);
+                const bool passwordOk = constantTimeEqual(password, config_.password);
                 if (userOk && passwordOk) {
+                    guard_.reset();
                     transport_.send(Writer(MSG_USERAUTH_SUCCESS).b);
                     return;
                 }
                 log_(L"Wrong user name or password (user \"" + printable(user) + L"\")");
+                uint64_t id;
+                memcpy(&id, sha256(Writer().str(user).str(password).b).data(), sizeof id);
+                if (guard_.addWrong(id))
+                    log_(std::format(L"Too many wrong passwords; refusing this address for {} minutes (or until you press Stop and Start)", LoginGuard::kBlockMinutes));
                 Sleep(1000);
                 if (++failures >= kMaxLoginAttempts) throw std::runtime_error("too many failed logins");
             } else if (method != "none" && ++failures >= 20) {
@@ -192,6 +201,7 @@ private:
     Transport transport_;
     const ServerConfig& config_;
     const Vfs& vfs_;
+    LoginGuard& guard_;
     Traffic& client_;
     Traffic& total_;
     LogFn log_;
@@ -203,6 +213,16 @@ private:
     Bytes inbox_;
     size_t inboxPos_ = 0;
 };
+}
+
+bool LoginGuard::addWrong(uint64_t passwordHash) {
+    const ULONGLONG now = GetTickCount64();
+    if (now - lastWrong.exchange(now) > kBlockMinutes * 60000ull) wrong = 0;
+    if (previous.exchange(passwordHash) == passwordHash) return false;
+    if (++wrong != kMaxWrong) return false;
+    blockedUntil = now + kBlockMinutes * 60000ull;
+    wrong = 0;
+    return true;
 }
 
 bool Server::start(const ServerConfig& config, std::wstring& error, const std::function<void()>& beforeListen) {
@@ -250,6 +270,7 @@ bool Server::start(const ServerConfig& config, std::wstring& error, const std::f
     }
     stopping_ = false;
     refusedUntil_.clear();
+    for (auto& [address, v] : visitors_) v.guard.reset();
     acceptThread_ = std::thread([this] { acceptLoop(); });
     return true;
 }
@@ -317,7 +338,20 @@ void Server::reap(bool all) {
         --it->visitor->open;
         it = list_.erase(it);
     }
-    std::erase_if(visitors_, [](const auto& entry) { return !entry.second.open && !entry.second.loggedIn; });
+    std::erase_if(visitors_, [](const auto& entry) { return !entry.second.open && !entry.second.loggedIn && !entry.second.guard.remembers(); });
+}
+
+void Server::makeRoom() {
+    std::map<Visitor*, size_t> waiting;
+    size_t all = 0;
+    const auto loggingIn = [](const Client& c) { return !c.since && !c.done && !c.dropped; };
+    for (auto& c : list_)
+        if (loggingIn(c)) { ++waiting[c.visitor]; ++all; }
+    if (all < kMaxLoggingIn) return;
+    const auto busiest = std::max_element(waiting.begin(), waiting.end(), [](const auto& a, const auto& b) { return a.second < b.second; })->first;
+    const auto oldest = std::find_if(list_.begin(), list_.end(), [&](const Client& c) { return c.visitor == busiest && loggingIn(c); });
+    oldest->dropped = true;
+    disconnect(*oldest);
 }
 
 void Server::acceptLoop() {
@@ -341,7 +375,9 @@ void Server::acceptLoop() {
             if (GetTickCount64() < it->second) { closesocket(s); continue; }
             refusedUntil_.erase(it);
         }
-        if (list_.size() >= kMaxClients) { closesocket(s); continue; }
+        if (const auto it = visitors_.find(address); it != visitors_.end() && it->second.guard.blocked()) { closesocket(s); continue; }
+        if (active_ >= kMaxClients) { closesocket(s); continue; }
+        makeRoom();
 
         const DWORD on = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof on);
@@ -368,9 +404,10 @@ void Server::serve(Client& c) {
     bool loggedIn = false;
     std::string reason;
     try {
-        Session session(c.sock, key_, config_, *vfs_, c.visitor->traffic, total, log);
+        Session session(c.sock, key_, config_, *vfs_, c.visitor->guard, c.visitor->traffic, total, log);
         session.login();
         loggedIn = true;
+        if (++active_ > kMaxClients) throw std::runtime_error("too many connections");
         c.since = GetTickCount64();
         c.visitor->loggedIn = true;
         log(L"Connected");
@@ -389,6 +426,7 @@ void Server::serve(Client& c) {
         else if (!normal) log(L"Connection refused: " + detail);
     }
     if (loggedIn) {
+        --active_;
         FILETIME now;
         GetSystemTimeAsFileTime(&now);
         c.visitor->left = uint64_t(now.dwHighDateTime) << 32 | now.dwLowDateTime;

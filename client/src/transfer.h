@@ -32,6 +32,7 @@ public:
     void cancel();
     virtual void wait();
     bool finished() const { return running_ == 0; }
+    bool reconnecting() const { return lastProgress_ && !connected; }
 
     std::atomic<uint64_t> bytesDone{ 0 }, bytesTotal{ 0 }, bytesSkipped{ 0 };
     std::atomic<uint32_t> filesDone{ 0 }, filesTotal{ 0 }, filesFailed{ 0 }, filesSkipped{ 0 };
@@ -67,6 +68,8 @@ private:
 
     std::atomic<bool> cancel_{ false };
     std::atomic<int> running_{ 0 }, exited_{ 0 };
+    std::atomic<uint64_t> dealtWith_{ 0 };
+    std::atomic<ULONGLONG> lastProgress_{ 0 };
     std::vector<std::thread> threads_;
     int alive_ = 0;
     std::wstring fatal_;
