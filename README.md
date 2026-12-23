@@ -56,8 +56,7 @@ and run it. The apps aren't code-signed, so Windows may show a SmartScreen warni
 <img src="media/h-speed.svg" width="100%" alt="03 Speed">
 
 <p align="center">
-  <b>About 70% faster than OpenSSH <code>sftp</code> on a single large file.</b><br>
-  <sub>From a quick test on one PC. Your results will depend on your network, disks and server.</sub>
+  <b>About 70% faster than OpenSSH <code>sftp</code> on a single large file.</b>
 </p>
 
 **Where the speed comes from**
