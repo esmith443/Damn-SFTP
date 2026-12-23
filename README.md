@@ -3,6 +3,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/esmith443/Damn-SFTP/releases/latest"><img src="https://img.shields.io/github/v/release/esmith443/Damn-SFTP?style=for-the-badge&label=release&color=22D3EE&labelColor=080D14" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Windows-10_%7C_11-22D3EE?style=for-the-badge&labelColor=080D14" alt="Windows 10 | 11">
   <img src="https://img.shields.io/badge/C%2B%2B-20-22D3EE?style=for-the-badge&labelColor=080D14" alt="C++20">
   <img src="https://img.shields.io/badge/dependencies-none-FBBF24?style=for-the-badge&labelColor=080D14" alt="No dependencies">
@@ -20,7 +21,13 @@
 | <img src="assets/screenshots/server.png" alt="Server window showing one client with 17 connections and live speed"> | <img src="assets/screenshots/client.png" alt="Client window downloading several files with 16 connections"> |
 | Pick a folder, press **Start**, copy the address. | Paste the address, pick files, press **Download**. |
 
-Use them together, or use either one with other SFTP software.
+<p align="center">
+  <a href="https://github.com/esmith443/Damn-SFTP/releases/latest/download/Damn-Simple-SFTP-Server.exe"><img src="https://img.shields.io/badge/download-server-FBBF24?style=for-the-badge&labelColor=080D14" alt="Download the server"></a>
+  <a href="https://github.com/esmith443/Damn-SFTP/releases/latest/download/Damn-Fast-SFTP-Client.exe"><img src="https://img.shields.io/badge/download-client-22D3EE?style=for-the-badge&labelColor=080D14" alt="Download the client"></a>
+</p>
+
+Use them together, or use either one with other SFTP software. Each app is a single file: download it
+and run it. The apps aren't code-signed, so Windows may show a SmartScreen warning the first time.
 
 <img src="media/h-server.svg" width="100%" alt="01 The server">
 
