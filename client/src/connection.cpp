@@ -14,6 +14,8 @@ enum : uint8_t {
 
 constexpr uint32_t kWindow = 64 * 1024 * 1024;
 constexpr uint32_t kChannelPacket = 255 * 1024;
+constexpr int kSendBuffer = 4 * 1024 * 1024;
+constexpr size_t kPack = 8 * 1024 * 1024;
 constexpr uint32_t kMaxSftpPacket = 1024 * 1024;
 constexpr DWORD kConnectTimeoutMs = 10000, kLoginTimeoutMs = 45000, kStallTimeoutMs = 60000;
 
@@ -59,6 +61,8 @@ void Connection::abort() {
     aborted_ = true;
     const SOCKET s = sock_;
     if (s == INVALID_SOCKET) return;
+    const linger discard{ 1, 0 };
+    setsockopt(s, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&discard), sizeof discard);
     shutdown(s, SD_BOTH);
     CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
 }
@@ -99,6 +103,7 @@ void Connection::connectSocket(const Account& a) {
             const DWORD on = 1;
             setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&on), sizeof on);
             setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&on), sizeof on);
+            setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&kSendBuffer), sizeof kSendBuffer);
             sock_ = s;
             return;
         }
@@ -190,7 +195,7 @@ void Connection::openChannel() {
             r.u32();
             remoteId_ = r.u32();
             remoteWindow_ = r.u32();
-            remoteMax_ = std::min(r.u32(), 32768u);
+            remoteMax_ = std::min(r.u32(), kChannelPacket);
             if (remoteMax_ < 64) throw std::runtime_error("the server's packet size is too small");
             transport_->send(Writer(MSG_CHANNEL_REQUEST).u32(remoteId_).str("subsystem").u8(1).str("sftp").b);
             break;
@@ -209,7 +214,9 @@ void Connection::openChannel() {
     if (v.type != FXP_VERSION) throw std::runtime_error("the server did not start SFTP");
     bool limits = false;
     while (v.body.left()) {
-        if (v.body.str() == "limits@openssh.com") limits = true;
+        const auto name = v.body.str();
+        if (name == "limits@openssh.com") limits = true;
+        if (name == "posix-rename@openssh.com") canReplace_ = true;
         v.body.str();
     }
     if (limits) {
@@ -217,9 +224,8 @@ void Connection::openChannel() {
         Reply l = receive();
         if (l.type == FXP_EXTENDED_REPLY) {
             l.body.u64();
-            const uint64_t read = l.body.u64();
-            l.body.u64();
-            const uint64_t handles = l.body.u64();
+            const uint64_t read = l.body.u64(), write = l.body.u64(), handles = l.body.u64();
+            if (write) maxWrite_ = uint32_t(std::clamp<uint64_t>(write, 4096, 256 * 1024));
             if (read) maxRead_ = uint32_t(std::clamp<uint64_t>(read, 4096, 256 * 1024));
             if (handles) maxHandles_ = uint32_t(std::clamp<uint64_t>(handles, 4, 1024));
         }
@@ -234,15 +240,29 @@ uint32_t Connection::request(uint8_t type, const Bytes& body) {
     return id;
 }
 
+std::optional<uint32_t> Connection::requestWrite(const std::string& handle, uint64_t offset, uint32_t length,
+                                                 const std::function<bool(uint8_t*)>& fill) {
+    const uint32_t id = nextId_++;
+    const size_t before = requests_.size();
+    const Bytes head = Writer().u32(uint32_t(21 + handle.size() + length)).u8(FXP_WRITE).u32(id).str(handle).u64(offset).u32(length).b;
+    requests_.insert(requests_.end(), head.begin(), head.end());
+    requests_.resize(before + head.size() + length);
+    if (fill(requests_.data() + before + head.size())) return id;
+    requests_.resize(before);
+    return std::nullopt;
+}
+
 void Connection::sendRequests() {
-    size_t pos = 0;
-    while (pos < requests_.size() && remoteWindow_) {
-        const size_t n = size_t(std::min({ uint64_t(requests_.size() - pos), uint64_t(remoteMax_), remoteWindow_ }));
-        transport_->send(Writer(MSG_CHANNEL_DATA).u32(remoteId_).u32(uint32_t(n)).b, View(requests_.data() + pos, n));
+    while (requestsPos_ < requests_.size() && remoteWindow_) {
+        const size_t n = size_t(std::min({ uint64_t(requests_.size() - requestsPos_), uint64_t(remoteMax_), remoteWindow_ }));
+        transport_->send(Writer(MSG_CHANNEL_DATA).u32(remoteId_).u32(uint32_t(n)).b, View(requests_.data() + requestsPos_, n));
         remoteWindow_ -= n;
-        pos += n;
+        requestsPos_ += n;
     }
-    requests_.erase(requests_.begin(), requests_.begin() + ptrdiff_t(pos));
+    if (requestsPos_ == requests_.size() || requestsPos_ > kPack) {
+        requests_.erase(requests_.begin(), requests_.begin() + ptrdiff_t(requestsPos_));
+        requestsPos_ = 0;
+    }
 }
 
 void Connection::pump() {
@@ -331,6 +351,16 @@ std::string Connection::realPath(const std::string& path) {
     if (r.type == FXP_STATUS) throw ServerError(statusText(r.body));
     if (r.type != FXP_NAME || r.body.u32() < 1) throw std::runtime_error("unexpected reply");
     return std::string(r.body.str());
+}
+
+RemoteFile Connection::stat(const std::string& path) {
+    request(FXP_STAT, Writer().str(path).b);
+    Reply r = receive();
+    if (r.type == FXP_STATUS) throw ServerError(statusText(r.body));
+    if (r.type != FXP_ATTRS) throw std::runtime_error("unexpected reply");
+    RemoteFile f;
+    readAttributes(r.body, f);
+    return f;
 }
 
 std::vector<RemoteFile> Connection::list(const std::string& path) {

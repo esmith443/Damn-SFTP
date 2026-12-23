@@ -11,6 +11,8 @@ struct Listing {
     std::vector<RemoteFile> files;
     std::string error;
     bool loggedIn = false;
+    bool readOnly = false;
+    bool damnSimple = false;
 };
 
 class Browser {
@@ -59,6 +61,11 @@ private:
                     if (!connection_) connect(q.account);
                     l.path = connection_->realPath(q.path.empty() ? "." : q.path);
                     l.files = connection_->list(l.path);
+                    l.damnSimple = connection_->isDamnSimple();
+                    try {
+                        const uint32_t mode = connection_->stat(l.path).mode;
+                        l.readOnly = mode && !(mode & 0222);
+                    } catch (const ServerError&) {}
                     break;
                 } catch (const LoginError& e) {
                     l.error = e.what();

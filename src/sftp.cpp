@@ -1,4 +1,5 @@
 #include "sftp.h"
+#include <winioctl.h>
 #include <algorithm>
 #include <format>
 
@@ -16,6 +17,16 @@ constexpr uint64_t kUnixEpoch = 116444736000000000ull;
 constexpr DWORD kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 constexpr size_t kMaxHandles = 256;
 constexpr DWORD kReadAhead = 1024 * 1024;
+constexpr uint64_t kSparseAbove = 4 * 1024 * 1024;
+constexpr std::string_view kPartSuffix = ".dfsc-part";
+
+bool isPart(std::string_view path) { return path.ends_with(kPartSuffix); }
+
+void setSparse(HANDLE h, bool on) {
+    FILE_SET_SPARSE_BUFFER b{ BOOLEAN(on) };
+    DWORD n = 0;
+    DeviceIoControl(h, FSCTL_SET_SPARSE, &b, sizeof b, nullptr, 0, &n, nullptr);
+}
 
 uint32_t toUnix(FILETIME ft) {
     const uint64_t t = uint64_t(ft.dwHighDateTime) << 32 | ft.dwLowDateTime;
@@ -97,22 +108,26 @@ Bytes Sftp::dispatch(uint8_t type, uint32_t id, Reader& r) {
     case FXP_SETSTAT: {
         requireWrite();
         const Target t = vfs_.resolve(r.str());
-        const uint32_t flags = Reader(r).u32();
+        Reader look = r;
+        const uint32_t flags = look.u32();
         ScopedFile f{ CreateFileW(t.real.c_str(), FILE_WRITE_ATTRIBUTES | ((flags & ATTR_SIZE) ? FILE_WRITE_DATA : 0),
                                   kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr) };
         if (f.h == INVALID_HANDLE_VALUE) throwWin32();
+        if ((flags & ATTR_TIMES) && isPart(t.virt) && (GetFileAttributesW(t.real.c_str()) & FILE_ATTRIBUTE_SPARSE_FILE)) setSparse(f.h, false);
         return setStat(id, f.h, r);
     }
     case FXP_FSETSTAT: {
         requireWrite();
         Handle& f = find(r.str(), false);
+        Reader look = r;
+        if ((look.u32() & ATTR_SIZE) && isPart(f.virt) && look.u64() >= kSparseAbove) setSparse(f.h, true);
         return setStat(id, f.h, r);
     }
     case FXP_REMOVE: {
         requireWrite();
         const Target t = vfs_.resolve(r.str());
         if (!DeleteFileW(t.real.c_str())) throwWin32();
-        log_(L"Deleted " + toWide(t.virt));
+        if (!isPart(t.virt)) log_(L"Deleted " + toWide(t.virt));
         return status(id, FX_OK);
     }
     case FXP_MKDIR: {
@@ -165,7 +180,7 @@ void Sftp::close(Handle& f) {
     } else {
         CloseHandle(f.h);
         if (f.sent) log_(std::format(L"Sent {} of {}", sizeText(f.sent), toWide(f.virt)));
-        if (f.received) log_(std::format(L"Received {} into {}", sizeText(f.received), toWide(f.virt)));
+        if (f.received && !isPart(f.virt)) log_(std::format(L"Received {} into {}", sizeText(f.received), toWide(f.virt)));
     }
     f.h = INVALID_HANDLE_VALUE;
 }
@@ -201,7 +216,7 @@ Bytes Sftp::open(uint32_t id, Reader& r) {
     f.append = flags & OPEN_APPEND;
     f.readAhead = !writing;
     f.virt = t.virt;
-    log_((writing ? L"Upload started: " : L"Download started: ") + toWide(t.virt));
+    if (!writing || !isPart(t.virt)) log_((writing ? L"Upload started: " : L"Download started: ") + toWide(t.virt));
     return addHandle(id, std::move(f));
 }
 
@@ -270,7 +285,8 @@ Bytes Sftp::write(uint32_t id, Reader& r) {
 void Sftp::attrs(Writer& w, DWORD attributes, uint64_t size, FILETIME access, FILETIME write) const {
     const bool dir = attributes & FILE_ATTRIBUTE_DIRECTORY;
     uint32_t mode = dir ? 0040755 : 0100644;
-    if (!allowWrite_ || (!dir && (attributes & FILE_ATTRIBUTE_READONLY))) mode &= ~0222u;
+    const bool fixed = dir ? vfs_.singleFile() : (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if (!allowWrite_ || fixed) mode &= ~0222u;
     w.u32(ATTR_SIZE | ATTR_UIDGID | ATTR_PERMISSIONS | ATTR_TIMES);
     w.u64(size).u32(0).u32(0).u32(mode).u32(toUnix(access)).u32(toUnix(write));
 }
@@ -375,6 +391,7 @@ Bytes Sftp::rename(uint32_t id, Reader& r, bool replace) {
     const Target from = vfs_.resolve(r.str()), to = vfs_.resolve(r.str());
     if (from.isRoot || to.isRoot) throw SftpError{ FX_PERMISSION_DENIED, "Permission denied" };
     if (!MoveFileExW(from.real.c_str(), to.real.c_str(), replace ? MOVEFILE_REPLACE_EXISTING : 0)) throwWin32();
-    log_(std::format(L"Renamed {} to {}", toWide(from.virt), toWide(to.virt)));
+    if (from.virt == to.virt + std::string(kPartSuffix)) log_(L"Received " + toWide(to.virt));
+    else log_(std::format(L"Renamed {} to {}", toWide(from.virt), toWide(to.virt)));
     return status(id, FX_OK);
 }

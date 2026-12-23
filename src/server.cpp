@@ -11,8 +11,8 @@ enum : uint8_t {
     MSG_CHANNEL_CLOSE = 97, MSG_CHANNEL_REQUEST = 98, MSG_CHANNEL_SUCCESS = 99, MSG_CHANNEL_FAILURE = 100,
 };
 
-constexpr uint32_t kWindow = 4 * 1024 * 1024;
-constexpr uint32_t kChannelPacket = 32 * 1024;
+constexpr uint32_t kWindow = 16 * 1024 * 1024;
+constexpr uint32_t kChannelPacket = 255 * 1024;
 constexpr uint32_t kMaxSendPacket = 255 * 1024;
 constexpr int kMaxLoginAttempts = 5;
 constexpr ULONGLONG kLoginTimeoutMs = 60 * 1000;

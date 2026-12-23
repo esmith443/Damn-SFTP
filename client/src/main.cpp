@@ -1,6 +1,7 @@
 #include "browser.h"
 #include "downloader.h"
 #include "text.h"
+#include "uploader.h"
 #include <commctrl.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -30,6 +31,7 @@ enum : int {
     ID_HOST = 100, ID_PORT, ID_USER, ID_PASSWORD, ID_REMEMBER, ID_CONNECT, ID_PATH, ID_UP, ID_LIST, ID_SAVE, ID_BROWSE,
     ID_OPEN, ID_CONNECTIONS, ID_DOWNLOAD, ID_PROGRESS, ID_STATUS, ID_LOG,
     ID_LABEL_HOST, ID_LABEL_PORT, ID_LABEL_USER, ID_LABEL_PASSWORD, ID_LABEL_PATH, ID_LABEL_SAVE, ID_LABEL_CONNECTIONS,
+    ID_UPLOAD, ID_UPLOAD_FILES, ID_UPLOAD_FOLDER,
 };
 
 struct TrustQuestion {
@@ -45,13 +47,18 @@ HANDLE g_quit;
 std::unique_ptr<Browser> g_browser;
 Account g_account;
 bool g_loggedIn = false, g_busy = false;
+bool g_readOnly = false, g_damnSimple = false;
+std::function<void()> g_afterListing;
+bool g_keepStatus = false;
 uint64_t g_ticket = 0;
 std::string g_path;
 std::vector<RemoteFile> g_files;
 int g_sortColumn = 0;
 bool g_sortDown = false;
 
-std::unique_ptr<Downloader> g_download;
+std::unique_ptr<Transfer> g_transfer;
+bool g_uploading = false;
+std::string g_uploadFolder;
 ULONGLONG g_started = 0;
 std::atomic<int> g_logLines{ 0 };
 struct Sample { ULONGLONG tick; uint64_t bytes; };
@@ -129,16 +136,18 @@ std::wstring durationText(uint64_t seconds) {
 
 int automaticConnections() { return std::clamp(int(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)), 4, 16); }
 
-bool downloading() { return g_download != nullptr; }
+bool transferring() { return g_transfer != nullptr; }
 
 void updateControls() {
     const bool ready = g_loggedIn && !g_busy;
-    for (const int id : { ID_HOST, ID_PORT, ID_USER, ID_PASSWORD, ID_REMEMBER, ID_CONNECT }) EnableWindow(item(id), !g_busy && !downloading());
+    for (const int id : { ID_HOST, ID_PORT, ID_USER, ID_PASSWORD, ID_REMEMBER, ID_CONNECT }) EnableWindow(item(id), !g_busy && !transferring());
     for (const int id : { ID_PATH, ID_UP, ID_LIST }) EnableWindow(item(id), ready);
-    for (const int id : { ID_SAVE, ID_BROWSE, ID_CONNECTIONS }) EnableWindow(item(id), !downloading());
-    EnableWindow(item(ID_DOWNLOAD), downloading() ? !g_download->cancelled() : ready && !g_files.empty());
+    for (const int id : { ID_SAVE, ID_BROWSE, ID_CONNECTIONS }) EnableWindow(item(id), !transferring());
+    EnableWindow(item(ID_DOWNLOAD), transferring() ? !g_transfer->cancelled() : ready && !g_files.empty());
+    EnableWindow(item(ID_UPLOAD), ready && !transferring());
+    setText(ID_UPLOAD, g_loggedIn && g_readOnly ? L"Upload\u2026 (read-only)" : L"Upload\u2026");
     const int selected = ListView_GetSelectedCount(item(ID_LIST));
-    setText(ID_DOWNLOAD, downloading() ? L"Cancel" : selected ? std::format(L"Download selected ({})", selected) : L"Download everything in this folder");
+    setText(ID_DOWNLOAD, transferring() ? L"Cancel" : selected ? std::format(L"Download selected ({})", selected) : L"Download everything in this folder");
 }
 
 std::wstring serverName(const Account& a) { return toWide(a.host) + L":" + std::to_wstring(a.port); }
@@ -216,7 +225,8 @@ void connect() {
     g_account.user = toUtf8(text(ID_USER));
     g_account.password = toUtf8(text(ID_PASSWORD));
     g_account.trust = [server = serverName(g_account)](View key) { return checkServer(server, key); };
-    g_loggedIn = false;
+    g_loggedIn = g_readOnly = false;
+    g_afterListing = nullptr;
     g_files.clear();
     ListView_SetItemCount(item(ID_LIST), 0);
     go(path, true);
@@ -255,28 +265,33 @@ void saveAccount() {
 void listed(Listing& l) {
     if (l.ticket != g_ticket) return;
     const bool wasLoggedIn = g_loggedIn;
+    const bool keepStatus = std::exchange(g_keepStatus, false);
+    const auto next = std::exchange(g_afterListing, nullptr);
     g_busy = false;
     g_loggedIn = l.loggedIn;
     if (l.error.empty()) {
         g_path = l.path;
         g_files = std::move(l.files);
+        g_readOnly = l.readOnly;
+        g_damnSimple = l.damnSimple;
         sortFiles();
         showFiles();
         SetWindowTextW(item(ID_PATH), toWide(g_path).c_str());
         if (!wasLoggedIn) {
-            addLog(L"Connected to " + serverName(g_account));
+            addLog(L"Connected to " + serverName(g_account) + (g_readOnly ? L" (read-only: you can download but not upload)" : L""));
             saveAccount();
         }
         uint64_t bytes = 0;
         size_t folders = 0;
         for (const auto& f : g_files) f.isDir() ? void(++folders) : void(bytes += f.size);
-        if (!downloading())
+        if (!transferring() && !keepStatus)
             setText(ID_STATUS, std::format(L"{}, {}, {}", countText(folders, L"folder"), countText(g_files.size() - folders, L"file"), sizeText(bytes)));
         updateControls();
         SetFocus(item(ID_LIST));
+        if (next) next();
         return;
     }
-    if (!downloading()) setText(ID_STATUS, l.loggedIn ? L"Connected" : L"Not connected");
+    if (!transferring() && !keepStatus) setText(ID_STATUS, l.loggedIn ? L"Connected" : L"Not connected");
     SetWindowTextW(item(ID_PATH), toWide(g_path).c_str());
     addLog((wasLoggedIn ? L"Could not open the folder: " : L"Could not connect: ") + toWide(l.error));
     updateControls();
@@ -327,6 +342,38 @@ void provideCell(LVITEMW& it) {
     wcsncpy_s(it.pszText, size_t(it.cchTextMax), s.c_str(), _TRUNCATE);
 }
 
+int chosenConnections() {
+    const int choice = ComboBox_GetCurSel(item(ID_CONNECTIONS));
+    wchar_t count[32] = L"";
+    ComboBox_GetLBText(item(ID_CONNECTIONS), choice, count);
+    saveText(kRegPath, L"Connections", choice <= 0 ? L"0" : count);
+    return choice <= 0 ? automaticConnections() : _wtoi(count);
+}
+
+Account transferAccount() {
+    Account account = g_account;
+    account.trust = [server = serverName(g_account)](View key) {
+        return loadText(kRegServers, server.c_str(), L"") == fingerprintOf(key);
+    };
+    return account;
+}
+
+void postLog(std::wstring line) {
+    const int count = ++g_logLines;
+    if (count > kMaxLogLines) return;
+    auto p = new std::wstring(count == kMaxLogLines ? L"(more messages left out)" : std::move(line));
+    if (!PostMessageW(g_wnd, WM_APP_LOG, 0, LPARAM(p))) delete p;
+}
+
+void showTransfer(std::unique_ptr<Transfer> transfer, bool upload) {
+    g_transfer = std::move(transfer);
+    g_uploading = upload;
+    g_samples.clear();
+    g_started = GetTickCount64();
+    SetTimer(g_wnd, kProgressTimer, 200, nullptr);
+    updateControls();
+}
+
 void startDownload() {
     std::wstring folder = text(ID_SAVE);
     if (folder.empty()) return complain(ID_SAVE, L"Choose where to save the files first.");
@@ -345,35 +392,118 @@ void startDownload() {
         if (size_t(row) < g_files.size()) items.push_back({ joinRemote(g_path, g_files[size_t(row)].name), g_files[size_t(row)] });
     if (items.empty()) return;
 
-    const int choice = ComboBox_GetCurSel(item(ID_CONNECTIONS));
-    wchar_t count[32] = L"";
-    ComboBox_GetLBText(item(ID_CONNECTIONS), choice, count);
-    const int connections = choice <= 0 ? automaticConnections() : _wtoi(count);
+    const int connections = chosenConnections();
     saveText(kRegPath, L"SaveTo", folder);
-    saveText(kRegPath, L"Connections", choice <= 0 ? L"0" : count);
-
-    Account account = g_account;
-    account.trust = [server = serverName(g_account)](View key) {
-        return loadText(kRegServers, server.c_str(), L"") == fingerprintOf(key);
-    };
     g_logLines = 0;
-    g_samples.clear();
-    g_started = GetTickCount64();
-    g_download = std::make_unique<Downloader>(account, connections, [](std::wstring line) {
-        const int count = ++g_logLines;
-        if (count > kMaxLogLines) return;
-        auto p = new std::wstring(count == kMaxLogLines ? L"(more messages left out)" : std::move(line));
-        if (!PostMessageW(g_wnd, WM_APP_LOG, 0, LPARAM(p))) delete p;
-    });
-    addLog(std::format(L"Downloading to {}", folder));
-    g_download->start(items, folder);
-    SetTimer(g_wnd, kProgressTimer, 200, nullptr);
-    updateControls();
+    auto download = std::make_unique<Downloader>(transferAccount(), connections, postLog);
+    addLog(L"Downloading to " + folder);
+    download->start(items, folder);
+    showTransfer(std::move(download), false);
 }
 
+void explainReadOnly() {
+    std::wstring s = L"You can download from this server, but it does not let you upload to this folder.\n\n";
+    s += g_damnSimple ? L"On the computer running Damn Simple SFTP Server: press Stop, make sure a folder is shared (not a single file), "
+                        L"tick \"Allow write access\" and press Start."
+                      : L"Try a different folder, or ask whoever runs the server for permission to write here.";
+    MessageBoxW(g_wnd, (s + L"\n\nThen just upload again; there is no need to reconnect first.").c_str(), kTitle, MB_ICONINFORMATION);
+}
+
+void whenWritable(std::function<void()> action) {
+    if (transferring()) return;
+    if (!g_loggedIn || g_busy) return complain(ID_HOST, L"Connect to a server first, then upload.");
+    if (!g_readOnly) return action();
+    go(g_path, false);
+    g_afterListing = [action = std::move(action)] {
+        if (!g_readOnly) return action();
+        if (g_damnSimple) return explainReadOnly();
+        if (MessageBoxW(g_wnd, L"The server says this folder is read-only, so uploading will probably fail.\n\nTry anyway?", kTitle,
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) action();
+    };
+}
+
+void startUpload(const std::vector<std::wstring>& paths) {
+    size_t conflicts = 0;
+    for (const std::wstring& p : paths) {
+        const std::wstring name = p.substr(p.find_last_of(L"\\/") + 1);
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        GetFileAttributesExW(longPath(p).c_str(), GetFileExInfoStandard, &a);
+        const uint64_t size = uint64_t(a.nFileSizeHigh) << 32 | a.nFileSizeLow;
+        conflicts += std::any_of(g_files.begin(), g_files.end(), [&](const RemoteFile& f) {
+            return upper(toWide(f.name)) == upper(name) &&
+                   (f.isDir() || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || f.size != size || f.modified != toUnix(a.ftLastWriteTime));
+        });
+    }
+    bool replace = false;
+    if (conflicts) {
+        const std::wstring s = countText(conflicts, L"item") + (conflicts == 1 ? L" already exists" : L" already exist") +
+            L" in this folder on the server. What should happen to files that are different?\n\n"
+            L"Yes: replace them with yours\nNo: keep both, and give yours a number\n\nIdentical files are skipped either way.";
+        const int answer = MessageBoxW(g_wnd, s.c_str(), kTitle, MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
+        if (answer == IDCANCEL) return;
+        replace = answer == IDYES;
+    }
+    const int connections = chosenConnections();
+    g_logLines = 0;
+    g_uploadFolder = g_path;
+    auto upload = std::make_unique<Uploader>(transferAccount(), connections, postLog);
+    addLog(L"Uploading to " + toWide(g_path));
+    upload->start(paths, g_path, replace);
+    showTransfer(std::move(upload), true);
+}
+
+void pickAndUpload(bool folders) {
+    IFileOpenDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg)))) return;
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | (folders ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
+    dlg->SetTitle(folders ? L"Choose folders to upload" : L"Choose files to upload");
+    std::vector<std::wstring> paths;
+    IShellItemArray* results = nullptr;
+    if (SUCCEEDED(dlg->Show(g_wnd)) && SUCCEEDED(dlg->GetResults(&results))) {
+        DWORD count = 0;
+        results->GetCount(&count);
+        for (DWORD i = 0; i < count; ++i) {
+            IShellItem* one = nullptr;
+            PWSTR path = nullptr;
+            if (FAILED(results->GetItemAt(i, &one))) continue;
+            if (SUCCEEDED(one->GetDisplayName(SIGDN_FILESYSPATH, &path))) paths.push_back(path);
+            CoTaskMemFree(path);
+            one->Release();
+        }
+        results->Release();
+    }
+    dlg->Release();
+    if (!paths.empty()) startUpload(paths);
+}
+
+void uploadMenu() {
+    RECT r;
+    GetWindowRect(item(ID_UPLOAD), &r);
+    const HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, ID_UPLOAD_FILES, L"&Files\u2026");
+    AppendMenuW(menu, MF_STRING, ID_UPLOAD_FOLDER, L"F&olders\u2026");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Or drop files and folders on this window");
+    TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, r.left, r.top, 0, g_wnd, nullptr);
+    DestroyMenu(menu);
+}
+
+void dropped(HDROP drop) {
+    std::vector<std::wstring> paths;
+    for (UINT i = 0, n = DragQueryFileW(drop, UINT_MAX, nullptr, 0); i < n; ++i) {
+        std::wstring path(size_t(DragQueryFileW(drop, i, nullptr, 0)), L'\0');
+        DragQueryFileW(drop, i, path.data(), UINT(path.size()) + 1);
+        paths.push_back(std::move(path));
+    }
+    DragFinish(drop);
+    if (transferring()) return addLog(L"Wait for the current transfer to finish, then drop the files again");
+    if (!paths.empty()) whenWritable([paths] { startUpload(paths); });
+}
 void updateProgress() {
-    if (!downloading()) return;
-    Downloader& d = *g_download;
+    if (!transferring()) return;
+    Transfer& d = *g_transfer;
     const bool finished = d.finished();
     const uint64_t done = d.bytesDone, total = d.bytesTotal, fetched = done - std::min<uint64_t>(done, d.bytesSkipped);
     const ULONGLONG now = GetTickCount64();
@@ -405,14 +535,22 @@ void updateProgress() {
     if (!d.complete()) SendMessageW(item(ID_PROGRESS), PBM_SETPOS, 0, 0);
     setText(ID_STATUS, s);
     addLog(s);
-    g_download.reset();
+    const auto uploader = dynamic_cast<Uploader*>(g_transfer.get());
+    const bool denied = uploader && uploader->denied();
+    g_transfer.reset();
     updateControls();
     FlashWindow(g_wnd, TRUE);
+    if (g_uploading && g_loggedIn && !g_busy && g_path == g_uploadFolder) {
+        go(g_path, false);
+        g_keepStatus = true;
+        setText(ID_STATUS, s);
+    }
+    if (denied) explainReadOnly();
 }
 
 void downloadOrCancel() {
-    if (!downloading()) return startDownload();
-    g_download->cancel();
+    if (!transferring()) return startDownload();
+    g_transfer->cancel();
     updateControls();
 }
 
@@ -466,6 +604,7 @@ void createControls() {
     make(L"BUTTON", L"&Browse\u2026", WS_TABSTOP, ID_BROWSE);
     make(L"BUTTON", L"Ope&n", WS_TABSTOP, ID_OPEN);
     make(L"BUTTON", L"&Download", WS_TABSTOP, ID_DOWNLOAD);
+    make(L"BUTTON", L"Upload\u2026", WS_TABSTOP, ID_UPLOAD);
     make(L"STATIC", L"Connec&tions", SS_CENTERIMAGE, ID_LABEL_CONNECTIONS);
     const HWND combo = make(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, ID_CONNECTIONS);
     make(PROGRESS_CLASSW, L"", 0, ID_PROGRESS);
@@ -542,7 +681,9 @@ void layout() {
     place(ID_PROGRESS, m, b, right - m, px(16));
     b -= px(38) + gap;
     const int comboLabel = px(80), combo = px(84);
-    place(ID_DOWNLOAD, m, b, right - m - comboLabel - combo - 2 * gap, px(38));
+    const int buttons = right - m - comboLabel - combo - 3 * gap, upload = buttons * 2 / 5;
+    place(ID_DOWNLOAD, m, b, buttons - upload, px(38));
+    place(ID_UPLOAD, m + buttons - upload + gap, b, upload, px(38));
     place(ID_LABEL_CONNECTIONS, right - combo - comboLabel, b + px(6), comboLabel, h);
     place(ID_CONNECTIONS, right - combo, b + px(7), combo, px(260));
     b -= h + gap;
@@ -581,7 +722,7 @@ void enterPressed() {
     const int focus = GetDlgCtrlID(GetFocus());
     if (focus == ID_LIST) openSelected();
     else if (focus == ID_PATH && g_loggedIn && !g_busy) go(toUtf8(text(ID_PATH)), false);
-    else if ((focus == ID_HOST || focus == ID_PORT || focus == ID_USER || focus == ID_PASSWORD) && !g_busy && !downloading()) connect();
+    else if ((focus == ID_HOST || focus == ID_PORT || focus == ID_USER || focus == ID_PASSWORD) && !g_busy && !transferring()) connect();
 }
 
 LRESULT onNotify(NMHDR& n) {
@@ -616,6 +757,7 @@ LRESULT CALLBACK wndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         applyFont();
         loadSettings();
         updateControls();
+        DragAcceptFiles(wnd, TRUE);
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
@@ -625,6 +767,9 @@ LRESULT CALLBACK wndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_BROWSE: chooseFolder(); break;
         case ID_OPEN: openSaveFolder(); break;
         case ID_DOWNLOAD: downloadOrCancel(); break;
+        case ID_UPLOAD: whenWritable(uploadMenu); break;
+        case ID_UPLOAD_FILES: pickAndUpload(false); break;
+        case ID_UPLOAD_FOLDER: pickAndUpload(true); break;
         }
         return 0;
     case WM_NOTIFY: return onNotify(*reinterpret_cast<NMHDR*>(lp));
@@ -639,6 +784,7 @@ LRESULT CALLBACK wndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_APP_TRUST: askTrust(*reinterpret_cast<TrustQuestion*>(lp)); return 0;
+    case WM_DROPFILES: dropped(HDROP(wp)); return 0;
     case WM_TIMER: updateProgress(); return 0;
     case WM_SIZE: if (wp != SIZE_MINIMIZED) layout(); return 0;
     case WM_GETMINMAXINFO:
@@ -653,12 +799,12 @@ LRESULT CALLBACK wndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CLOSE:
-        if (downloading() && MessageBoxW(wnd, L"A download is still running. Stop it and close?", kTitle, MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
+        if (transferring() && MessageBoxW(wnd, L"A transfer is still running. Stop it and close?", kTitle, MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
         DestroyWindow(wnd);
         return 0;
     case WM_DESTROY:
         SetEvent(g_quit);
-        g_download.reset();
+        g_transfer.reset();
         g_browser.reset();
         PostQuitMessage(0);
         return 0;

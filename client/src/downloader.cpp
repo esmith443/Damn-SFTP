@@ -5,24 +5,6 @@
 #include <unordered_map>
 
 namespace {
-constexpr uint32_t kBlock = 240 * 1024;
-constexpr uint64_t kPipeline = 8 * 1024 * 1024;
-constexpr size_t kMaxRequests = 256, kMaxOpenFiles = 128;
-constexpr uint64_t kShareAbove = 4 * 1024 * 1024;
-constexpr int kMaxDepth = 100, kReconnects = 5;
-constexpr wchar_t kPartSuffix[] = L".dfsc-part";
-constexpr uint64_t kUnixEpoch = 116444736000000000ull;
-
-FILETIME fromUnix(uint32_t t) {
-    const uint64_t v = uint64_t(t) * 10000000 + kUnixEpoch;
-    return { DWORD(v), DWORD(v >> 32) };
-}
-
-std::wstring upper(std::wstring s) {
-    CharUpperBuffW(s.data(), DWORD(s.size()));
-    return s;
-}
-
 std::wstring safeName(const std::string& name) {
     std::wstring s = toWide(name);
     for (wchar_t& c : s)
@@ -47,14 +29,6 @@ std::wstring windowsError(DWORD e = GetLastError()) {
     }
 }
 
-std::wstring statusReason(Reader r) {
-    const uint32_t code = r.u32();
-    if (code == 2) return L"no such file on the server";
-    if (code == 3) return L"the server denied access";
-    const std::wstring text = r.left() >= 4 ? toWide(r.str()) : L"";
-    return text.empty() ? std::format(L"server error {}", code) : text;
-}
-
 struct LocalError { std::wstring reason; };
 }
 
@@ -70,11 +44,11 @@ public:
         maxFiles_(std::min<size_t>(kMaxOpenFiles, std::max<size_t>(c.maxHandles() * 3 / 4, 1))) {}
 
     void run() {
-        while (!d_.cancel_) {
+        while (!d_.halt_) {
             fill();
             if (requests_.empty()) {
                 std::unique_lock lock(d_.mutex_);
-                if (!d_.openTasks_ || d_.cancel_) return;
+                if (!d_.openTasks_ || d_.halt_) return;
                 if (!workAvailable()) d_.changed_.wait(lock);
                 continue;
             }
@@ -219,7 +193,7 @@ private:
                 reading_.push_back(q.folder);
                 for (int i = 0; i < 4; ++i) readFolder(q.folder);
             } else {
-                d_.reportFailure(q.folder->folder.remote, r.type == FXP_STATUS ? statusReason(r.body) : L"unexpected reply");
+                d_.reportFailure(toWide(q.folder->folder.remote), r.type == FXP_STATUS ? statusReason(r.body) : L"unexpected reply");
                 std::lock_guard lock(d_.mutex_);
                 d_.taskDone();
             }
@@ -295,7 +269,7 @@ private:
         }
         if (f->reads) return;
 
-        if (!f->error.empty()) d_.reportFailure(f->folder.remote, f->error);
+        if (!f->error.empty()) d_.reportFailure(toWide(f->folder.remote), f->error);
         for (const RemoteFile& e : f->entries) {
             const std::string path = joinRemote(f->folder.remote, e.name);
             if (e.isDir()) d_.addFolder(path, d_.claimName(f->folder.local, e.name), f->folder.depth + 1);
@@ -324,93 +298,25 @@ private:
 };
 
 void Downloader::start(const std::vector<Item>& items, const std::wstring& folder) {
-    std::wstring base = folder;
-    if (!base.starts_with(L"\\\\?\\")) base = base.starts_with(L"\\\\") ? L"\\\\?\\UNC" + base.substr(1) : L"\\\\?\\" + base;
-    while (base.ends_with(L'\\')) base.pop_back();
+    const std::wstring base = longPath(folder);
     for (const Item& i : items) {
         if (i.file.isDir()) addFolder(i.path, claimName(base, i.file.name), 0);
         else addFile(i.path, i.file, base);
     }
-    running_ = alive_ = wanted_;
-    for (int i = 0; i < wanted_; ++i) threads_.emplace_back([this, i] { workerMain(i); --running_; });
-}
-
-void Downloader::cancel() {
-    std::lock_guard lock(mutex_);
-    cancel_ = true;
-    for (Connection* c : connections_) c->abort();
-    changed_.notify_all();
+    launch();
 }
 
 void Downloader::wait() {
-    for (auto& t : threads_) t.join();
-    threads_.clear();
+    Transfer::wait();
     std::lock_guard lock(mutex_);
     waiting_.clear();
     active_.clear();
 }
 
-bool Downloader::complete() {
-    std::lock_guard lock(mutex_);
-    return openTasks_ == 0;
-}
-
-std::wstring Downloader::fatalError() {
-    std::lock_guard lock(mutex_);
-    return fatal_;
-}
-
-void Downloader::workerMain(int index) {
-    if (index) {
-        std::unique_lock lock(mutex_);
-        changed_.wait_for(lock, std::chrono::milliseconds(index * 15), [&] { return cancel_.load() || !openTasks_; });
-    }
-    std::wstring reason;
-    for (int failures = 0;;) {
-        {
-            std::lock_guard lock(mutex_);
-            if (cancel_ || !openTasks_) break;
-        }
-        Connection connection;
-        {
-            std::lock_guard lock(mutex_);
-            connections_.push_back(&connection);
-        }
-        bool fatal = false, opened = false;
-        try {
-            connection.open(account_);
-            opened = true;
-            ++connected;
-            failures = 0;
-            Worker worker(*this, connection);
-            try { worker.run(); }
-            catch (...) { worker.giveBack(); throw; }
-        } catch (const LoginError& e) {
-            fatal = true;
-            reason = toWide(e.what());
-        } catch (const std::exception& e) {
-            reason = toWide(e.what());
-        }
-        if (opened) --connected;
-
-        std::unique_lock lock(mutex_);
-        std::erase(connections_, &connection);
-        if (cancel_ || !openTasks_) break;
-        if (fatal || ++failures > kReconnects) {
-            if (--alive_ == 0) {
-                fatal_ = reason;
-                changed_.notify_all();
-            }
-            return;
-        }
-        changed_.wait_for(lock, std::chrono::milliseconds(250 << failures), [&] { return cancel_.load() || !openTasks_; });
-    }
-}
-
-void Downloader::taskDone() {
-    if (--openTasks_) return;
-    changed_.notify_all();
-    for (Connection* c : connections_) c->abort();
+void Downloader::work(Connection& connection) {
+    Worker worker(*this, connection);
+    try { worker.run(); }
+    catch (...) { worker.giveBack(); throw; }
 }
 
 std::wstring Downloader::claimName(const std::wstring& folder, const std::string& name) {
@@ -426,10 +332,10 @@ std::wstring Downloader::claimName(const std::wstring& folder, const std::string
 }
 
 void Downloader::addFolder(const std::string& remote, const std::wstring& local, int depth) {
-    if (depth > kMaxDepth) return reportFailure(remote, L"folders are nested too deeply");
+    if (depth > kMaxDepth) return reportFailure(toWide(remote), L"folders are nested too deeply");
     if (!CreateDirectoryW(local.c_str(), nullptr)) {
         const DWORD error = GetLastError(), a = GetFileAttributesW(local.c_str());
-        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) return reportFailure(remote, windowsError(error));
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) return reportFailure(toWide(remote), windowsError(error));
     }
     std::lock_guard lock(mutex_);
     folders_.push_back({ remote, local, depth });
@@ -460,7 +366,8 @@ void Downloader::addFile(const std::string& remote, const RemoteFile& f, const s
             return;
         }
         job->target = claimName(folder, f.name);
-    }    job->part = job->target + kPartSuffix;
+    }
+    job->part = job->target + toWide(kPartSuffix);
 
     if (!f.size) {
         try {
@@ -469,7 +376,7 @@ void Downloader::addFile(const std::string& remote, const RemoteFile& f, const s
             completed(job);
         } catch (const LocalError& e) {
             job->closed = true;
-            reportFailure(remote, e.reason);
+            reportFailure(toWide(remote), e.reason);
         }
         return;
     }
@@ -509,7 +416,7 @@ void Downloader::completed(const JobPtr& job) {
     } else {
         const std::wstring reason = windowsError();
         DeleteFileW(job->part.c_str());
-        reportFailure(job->remote, reason);
+        reportFailure(toWide(job->remote), reason);
     }
     if (!job->size) return;
     std::lock_guard lock(mutex_);
@@ -523,10 +430,5 @@ void Downloader::fail(const JobPtr& job, const std::wstring& reason) {
         job->closed = true;
         taskDone();
     }
-    reportFailure(job->remote, reason);
-}
-
-void Downloader::reportFailure(const std::string& remote, const std::wstring& reason) {
-    ++filesFailed;
-    log_(L"Failed: " + toWide(remote) + L" \u2014 " + reason);
+    reportFailure(toWide(job->remote), reason);
 }

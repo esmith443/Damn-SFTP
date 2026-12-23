@@ -11,15 +11,15 @@
 </p>
 
 <p align="center">
-  <b>Sharing a folder shouldn't need a config file. Downloading one shouldn't leave your PC idle.</b><br>
+  <b>Sharing a folder shouldn't need a config file. Moving one shouldn't leave your PC idle.</b><br>
   Damn Simple SFTP Server shares a file or folder in a few clicks.<br>
-  Damn Fast SFTP Client pulls it down over many connections at once.
+  Damn Fast SFTP Client downloads and uploads over many connections at once.
 </p>
 
 | Damn Simple SFTP Server | Damn Fast SFTP Client |
 | :---: | :---: |
-| <img src="assets/screenshots/server.png" alt="Server window showing one client with 17 connections and live speed"> | <img src="assets/screenshots/client.png" alt="Client window downloading several files with 16 connections"> |
-| Pick a folder, press **Start**, copy the address. | Paste the address, pick files, press **Download**. |
+| <img src="assets/screenshots/server.png" alt="Server window showing one client with 17 connections and live speed"> | <img src="assets/screenshots/client.png" alt="Client window after a finished transfer, with the Download and Upload buttons"> |
+| Pick a folder, press **Start**, copy the address. | Paste the address, then download files or drop yours in. |
 
 <p align="center">
   <a href="https://github.com/esmith443/Damn-SFTP/releases/latest/download/Damn-Simple-SFTP-Server.exe"><img src="https://img.shields.io/badge/download-server-FBBF24?style=for-the-badge&labelColor=080D14" alt="Download the server"></a>
@@ -45,11 +45,14 @@ and run it. The apps aren't code-signed, so Windows may show a SmartScreen warni
 
 1. Paste an `sftp://` address, or type the server, port and user.
 2. Enter the password and press **Connect**.
-3. Select files or folders and press **Download**. Select nothing to get the whole folder.
+3. **Download:** select files or folders and press **Download**. Select nothing to get the whole folder.
+4. **Upload:** press **Upload…**, or drop files and folders on the window. They go into the folder you have open.
 
-- **Big files are split** across connections, and small files are fetched side by side.
-- **Dropped connections recover.** The missing pieces are fetched again.
-- **Nothing gets overwritten.** Files you already have are skipped, and a different file with the same name is saved next to yours.
+- **Big files are split** across connections, and small files move side by side, in both directions.
+- **Dropped connections recover.** The missing pieces are sent or fetched again.
+- **Nothing gets overwritten by surprise.** Identical files are skipped. Downloads are saved next to a different file with the same name, and uploads ask whether to replace it or keep both.
+- **No half-finished files.** An upload only gets its real name once every byte has arrived.
+- **Read-only servers are explained.** The upload button tells you when you can't write to a folder, and what to change.
 - **Live progress** with speed, files, connections and time left.
 - **You choose the number of connections**, from 1 to 32, or leave it on Auto.
 
@@ -62,7 +65,7 @@ and run it. The apps aren't code-signed, so Windows may show a SmartScreen warni
 **Where the speed comes from**
 
 - One thread per connection, so encryption is spread over the CPU cores.
-- Many large reads are requested ahead of time, so distance costs much less.
+- Many large blocks are requested or sent ahead of time, so distance costs much less.
 - AES-GCM through Windows' own hardware-accelerated crypto.
 - Data is decrypted in place instead of being copied around.
 
@@ -85,9 +88,9 @@ and run it. The apps aren't code-signed, so Windows may show a SmartScreen warni
 
 - **Passwords only.** Key-file login isn't supported.
 - **No Ed25519 host keys.** The client needs the server to offer an ECDSA P-256 or RSA key.
-- **The client only downloads.** The server accepts uploads from other SFTP clients.
+- **Uploading needs write access.** On Damn Simple SFTP Server, share a folder and tick **Allow write access** before you press **Start**.
 - **One user per server**, with up to 64 connections in total. If a server refuses some logins, pick fewer connections in the client.
-- **Tested on Windows 10**, with the client downloading from Damn Simple SFTP Server. Other servers should work but haven't been tested.
+- **Tested on Windows 10**, mostly with the two apps together. The client was also tested with OpenSSH's file transfer server; others should work but haven't been tested.
 
 <img src="media/h-build.svg" width="100%" alt="06 Build from source">
 
@@ -106,6 +109,6 @@ Copy them anywhere; there's no installer and no runtime to add.
 | Folder | What's inside |
 | --- | --- |
 | `src` | The server, plus the SSH transport both apps share |
-| `client/src` | The client: connection, download engine and window |
+| `client/src` | The client: connection, download and upload engines, and window |
 
 <p align="center"><sub>Damn simple. Damn fast. That's it.</sub></p>

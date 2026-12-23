@@ -48,6 +48,7 @@ public:
     View read();
     void send(View payload, View more = {});
     void flush();
+    const std::string& peerVersion() const { return peerVersion_; }
     static constexpr size_t kMaxPacket = 256 * 1024;
     void setDeadline(ULONGLONG tick) { deadline_ = tick; }
     void clearDeadline(DWORD stallTimeoutMs = 0);
