@@ -111,4 +111,6 @@ Copy them anywhere; there's no installer and no runtime to add.
 | `src` | The server, plus the SSH transport both apps share |
 | `client/src` | The client: connection, download and upload engines, and window |
 
+Released under the [MIT License](LICENSE): use it, change it and share it, just keep the copyright notice.
+
 <p align="center"><sub>Damn simple. Damn fast. That's it.</sub></p>
