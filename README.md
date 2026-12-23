@@ -48,14 +48,10 @@ Use them together, or use either one with other SFTP software.
 
 <img src="media/h-speed.svg" width="100%" alt="03 Speed">
 
-| Test | Damn Fast | OpenSSH `sftp` |
-| --- | ---: | ---: |
-| One 1–3 GB file | **2,300–2,900 MB/s** | 1,360 MB/s |
-| 4,000 files of 20 KB | **0.7–2.6 s** | 3.7 s |
-| 300 MB file, 100 ms round trip | **161–177 MB/s** | 15–41 MB/s |
-
-Measured with both apps on the same 8-core PC, so no network card was involved. The 100 ms delay was
-simulated. On a real network, expect the network, the disk or the server to be the limit.
+<p align="center">
+  <b>About 70% faster than OpenSSH <code>sftp</code> on a single large file.</b><br>
+  <sub>From a quick test on one PC. Your results will depend on your network, disks and server.</sub>
+</p>
 
 **Where the speed comes from**
 
